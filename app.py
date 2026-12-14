@@ -87,7 +87,6 @@ def load_slot_scenes(slot_id):
 
 def save_slot_scenes(slot_id, scenes):
     slot_dir = get_slot_dir(slot_id)
-    # 統一重新編號與重命名圖片檔案，確保 001, 002... 連續無斷層
     temp_records = []
     for idx, sc in enumerate(scenes):
         old_path = os.path.join(slot_dir, sc["image"])
@@ -128,7 +127,6 @@ def allocate_rolling_slot(first_line_summary):
             chosen_slot = candidate
             break
     if chosen_slot is None:
-        # 若 5 格全部被鎖定，強制使用 next_write_slot 並解除鎖定提示
         chosen_slot = start_slot
         state["slots"][str(chosen_slot)]["locked"] = False
 
@@ -180,7 +178,6 @@ def get_pipeline(use_ip_adapter=False):
             variant="fp16" if DTYPE == torch.float16 else None
         )
         _pipe.scheduler = EulerDiscreteScheduler.from_config(_pipe.scheduler.config)
-        # 相容新版 diffusers 的 VAE slicing 寫法
         if hasattr(_pipe, "vae") and hasattr(_pipe.vae, "enable_slicing"):
             _pipe.vae.enable_slicing()
         elif hasattr(_pipe, "enable_vae_slicing"):
@@ -254,11 +251,10 @@ def translate_with_ollama(text, model_name="qwen2.5"):
     try:
         import urllib.request
         prompt_instruction = (
-            "你是一位專業的 AI 繪圖提示詞專家。請將以下繁體中文（包含台灣、香港慣用語、古風武俠或現代場景）"
-            "精準轉譯為高品質的英文 Stable Diffusion XL 繪圖標籤（Comma-separated English tags）。"
-            "只輸出英文提示詞本身，不要輸出任何解釋、引號或中文：
-
-"
+            "你是一位專業的 AI 繪圖視覺導演與提示詞專家。請將以下繁體中文（包含台灣、香港慣用語、古風武俠或現代場景）"
+            "精準轉譯為高品質的英文 Stable Diffusion XL 繪圖視覺描述（Comma-separated English visual tags），"
+            "重點提取人物動作、神情、服裝、環境光影與鏡頭構圖。"
+            "只輸出英文提示詞本身，不要輸出任何解釋、引號或中文：\n\n"
             f"{text}"
         )
         payload = json.dumps({
@@ -283,12 +279,6 @@ def translate_with_ollama(text, model_name="qwen2.5"):
 # 4. 劇本解析與生圖邏輯
 # ==========================================
 def parse_script_lines(script_text):
-    """
-    支援格式：
-    1. [6秒] 倫敦雨夜，亞瑟站在路燈下抽菸 | 字幕台詞(選填)
-    2. 6s | 倫敦雨夜的街頭
-    3. 純文字一行一幕（預設 5 秒，該行文字同時作為字幕）
-    """
     scenes = []
     for raw_line in script_text.strip().splitlines():
         line = raw_line.strip()
@@ -298,13 +288,11 @@ def parse_script_lines(script_text):
         subtitle = ""
         desc = line
 
-        # 擷取開頭時間標記，例如 [6秒] 或 [6s] 或 (5.5秒)
         m = re.match(r"^[\[\(（](\d+(?:\.\d+)?)\s*(?:秒|s|sec)?[\]\)）]\s*(.*)$", line, re.IGNORECASE)
         if m:
             duration = float(m.group(1))
             desc = m.group(2).strip()
 
-        # 若用 | 分隔「畫面描述 | 字幕台詞」
         if "|" in desc:
             parts = desc.split("|", 1)
             desc = parts[0].strip()
@@ -325,7 +313,7 @@ def get_resolution_from_aspect(aspect_ratio):
         return 768, 1344
     elif aspect_ratio == "1:1 正方形 (IG / 封面)":
         return 1024, 1024
-    return 1344, 768  # 預設 16:9 橫屏
+    return 1344, 768
 
 
 def generate_single_pil(
@@ -364,7 +352,6 @@ def generate_single_pil(
     result = pipe(**kwargs).images[0]
 
     if use_upscale:
-        # 放大前卸載 IP-Adapter 保護 Mac 記憶體
         if use_ip:
             release_ip_adapter_memory()
         result = upscale_image(result)
@@ -701,8 +688,7 @@ def build_srt_from_scenes(scenes, srt_path):
             lines.append("")
         cur_t += dur
     with open(srt_path, "w", encoding="utf-8") as f:
-        f.write("
-".join(lines))
+        f.write("\n".join(lines))
     return len(lines) > 0
 
 
@@ -720,11 +706,9 @@ def render_final_video(
     if not scenes:
         return "⚠️ 目前選中的存檔槽沒有任何圖片，請先生成或上傳圖片！", None
 
-    # 讀取第一張圖取得輸出解析度
     first_img_path = os.path.join(slot_dir, scenes[0]["image"])
     with Image.open(first_img_path) as im:
         out_w, out_h = im.size
-        # 確保寬高為偶數以符合 H.264 編碼規範
         out_w = out_w - (out_w % 2)
         out_h = out_h - (out_h % 2)
 
@@ -738,7 +722,6 @@ def render_final_video(
         clip_path = os.path.join(slot_dir, f"_clip_{idx:03d}.mp4")
 
         if enable_ken_burns:
-            # 交替使用緩慢推進 (Zoom In) 與緩慢拉遠 (Zoom Out)
             if idx % 2 == 0:
                 z_expr = "min(zoom+0.0008,1.15)"
             else:
@@ -776,8 +759,7 @@ def render_final_video(
     concat_list_path = os.path.join(slot_dir, "_concat.txt")
     with open(concat_list_path, "w", encoding="utf-8") as f:
         for cp in clip_paths:
-            f.write(f"file '{cp}'
-")
+            f.write(f"file '{cp}'\n")
 
     merged_silent_video = os.path.join(slot_dir, "_merged_silent.mp4")
     subprocess.run([
@@ -785,7 +767,6 @@ def render_final_video(
         "-i", concat_list_path, "-c", "copy", merged_silent_video
     ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    # 處理字幕
     subtitled_video = merged_silent_video
     if enable_subtitles:
         srt_to_use = None
@@ -798,7 +779,7 @@ def render_final_video(
 
         if srt_to_use and os.path.exists(srt_to_use):
             subtitled_video = os.path.join(slot_dir, "_merged_subtitled.mp4")
-            escaped_srt = srt_to_use.replace("\", "/").replace(":", "\:")
+            escaped_srt = srt_to_use.replace("\\", "/").replace(":", "\\:")
             style_str = f"FontSize={int(subtitle_font_size)},PrimaryColour=&H00FFFFFF,BackColour=&H80000000,BorderStyle=4,Outline=1,MarginV=28"
             subprocess.run([
                 "ffmpeg", "-y",
@@ -824,7 +805,6 @@ def render_final_video(
     else:
         shutil.copy(subtitled_video, final_output)
 
-    # 清理暫存片段
     for cp in clip_paths:
         if os.path.exists(cp):
             os.remove(cp)
@@ -846,7 +826,6 @@ def create_ui():
         gr.Markdown("# 🎬 有聲書劇本 AI 自動生圖與製片 2.0")
         gr.Markdown("底層模型：`segmind/SSD-1B` + `IP-Adapter SDXL` + `Real-ESRGAN x2plus`")
 
-        # 頂部全局 5 格滾動存檔列
         with gr.Row():
             slot_dropdown = gr.Dropdown(
                 label="💾 5 格滾動式自動存檔槽（選擇要查看或編輯的存檔）",
@@ -861,26 +840,22 @@ def create_ui():
             )
 
         with gr.Tabs():
-            # ------------------------------------------
-            # 分頁 1：劇本批次生成插圖
-            # ------------------------------------------
             with gr.Tab("1️⃣ 劇本批次生成插圖"):
                 with gr.Row():
                     with gr.Column(scale=3):
                         script_input = gr.Textbox(
-                            label="劇本輸入（每行一幕，支援格式：[秒數] 畫面描述 | 字幕台詞）",
+                            label="劇本輸入（每行一幕，支援格式：[秒數] 畫面描述 | 字幕台詞，亦可只輸入純畫面描述）",
                             lines=10,
-                            placeholder="[6秒] 倫敦雨夜，昏黃路燈下的濕漉石板路，亞瑟穿著深色風衣抽菸 | 倫敦的雨夜總是特別漫長。
-[5秒] 亞瑟抬頭望向遠處陰暗的鐘樓 | 他知道今晚註定不會平靜。"
+                            placeholder="[6秒] 倫敦雨夜，昏黃路燈下的濕漉石板路，亞瑟穿著深色風衣抽菸 | 倫敦的雨夜總是特別漫長。\n[5秒] 亞瑟抬頭望向遠處陰暗的鐘樓 | 他知道今晚註定不會平靜。"
                         )
                         with gr.Row():
                             style_prefix_input = gr.Textbox(
-                                label="🎨 全局畫風前綴鎖定",
-                                value="masterpiece, storybook illustration, cinematic lighting, rich details",
+                                label="🎨 全局畫風前綴鎖定（選填，留空則完全依劇本發揮）",
+                                value="masterpiece, cinematic lighting, rich details",
                                 placeholder="例如：watercolor storybook illustration, warm lighting"
                             )
                             char_lock_input = gr.Textbox(
-                                label="👤 全局主角外觀描述鎖定",
+                                label="👤 全局主角外觀描述鎖定（選填）",
                                 placeholder="例如：Arthur, disheveled brown hair, sharp blue eyes, dark brown trench coat"
                             )
                         neg_prompt_input = gr.Textbox(
@@ -906,16 +881,13 @@ def create_ui():
                             steps_slider = gr.Slider(label="採樣步數 (Steps)", minimum=15, maximum=40, value=25, step=1)
                             seed_input = gr.Number(label="固定種子碼 (-1為隨機)", value=42, precision=0)
                         with gr.Row():
-                            use_ollama_cb = gr.Checkbox(label="啟用本機 Ollama 繁中轉英文", value=False)
+                            use_ollama_cb = gr.Checkbox(label="啟用本機 Ollama 繁中轉英文（輸入中文劇本時建議開啟）", value=True)
                             ollama_model_tb = gr.Textbox(label="Ollama 模型名稱", value="qwen2.5")
                         use_upscale_cb = gr.Checkbox(label="啟用 Real-ESRGAN 2倍無損畫質放大", value=True)
 
                 batch_gen_btn = gr.Button("🚀 開始批次生成插圖（自動存入下一個可用存檔槽）", variant="primary")
                 batch_status = gr.Textbox(label="執行狀態", interactive=False)
 
-            # ------------------------------------------
-            # 分頁 2：分鏡剪輯台（微調、重繪、覆蓋、插入、刪除、排序）
-            # ------------------------------------------
             with gr.Tab("2️⃣ 分鏡剪輯台（微調 / 插入 / 刪除 / 排序）"):
                 storyboard_gallery = gr.Gallery(
                     label="🎞️ 當前存檔分鏡總覽牆",
@@ -959,9 +931,6 @@ def create_ui():
 
                 edit_status = gr.Textbox(label="剪輯台操作訊息", interactive=False)
 
-            # ------------------------------------------
-            # 分頁 3：一鍵合成有聲書影片
-            # ------------------------------------------
             with gr.Tab("3️⃣ 一鍵製片（動態運鏡 & 自動字幕）"):
                 with gr.Row():
                     with gr.Column(scale=2):
@@ -975,9 +944,6 @@ def create_ui():
                     with gr.Column(scale=3):
                         final_video_output = gr.Video(label="成品影片預覽與下載")
 
-        # ==========================================
-        # 事件綁定區
-        # ==========================================
         slot_dropdown.change(
             fn=on_slot_change,
             inputs=[slot_dropdown],
