@@ -444,7 +444,7 @@ def build_audiobook_video(audio_file, transition_sec, fps):
 
 # ================= 建立 Gradio 網頁介面 =================
 with gr.Blocks(title="有聲書劇本 AI 自動生圖與製片工作室", theme=gr.themes.Soft()) as demo:
-    gr.Markdown("# 🎬 有聲書劇本 AI 自動生圖與製片工作室（100% 可商用版）")
+    gr.Markdown("# 🎬 有聲書劇本 AI 自動生圖與製片工作室（可商用）")
     gr.Markdown("底層模型：`segmind/SSD-1B` (Apache 2.0) + `Real-ESRGAN x2plus` (BSD-3-Clause) | 支援 `[Character: 名字=外貌]` 與 `[Pic: 秒數 | 補充描述]`")
 
     with gr.Tabs():
