@@ -95,7 +95,7 @@ def get_pipeline():
         pipe.to(device)
 
     pipe.enable_attention_slicing()
-    pipe.enable_vae_slicing()
+    pipe.vae.enable_slicing()
     CACHED_PIPE = pipe
     return pipe
 
