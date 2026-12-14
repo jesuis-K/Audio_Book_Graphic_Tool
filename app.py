@@ -22,13 +22,22 @@ OLLAMA_MODEL = "qwen2.5"
 DEFAULT_STYLE = "masterpiece, storybook illustration, cinematic lighting, rich details, "
 DEFAULT_NEG = "lowres, bad anatomy, bad hands, text, error, missing fingers, blurry, watermark, signature, ugly"
 
+# 針對 SSD-1B (SDXL 架構) 最佳化的常用影音平台解析度預設表 (皆為 64 的倍數，總像素約 1MP)
+ASPECT_RATIOS = {
+    "16:9 橫式寬螢幕 - YouTube / B站 (1344x768)": (1344, 768),
+    "16:9 標準輕量版 - 速度快一半 (1024x576)": (1024, 576),
+    "9:16 直式短影音 - Shorts / Reels / TikTok (768x1344)": (768, 1344),
+    "1:1 正方形 - IG 貼文 / Podcast 封面 (1024x1024)": (1024, 1024),
+    "4:3 傳統簡報 / 平板比例 (1152x896)": (1152, 896),
+    "21:9 電影超寬銀幕 (1536x640)": (1536, 640),
+}
+
 BASE_DIR = Path(__file__).resolve().parent
 OUTPUT_DIR = BASE_DIR / "output_images"
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 TIMELINE_FILE = OUTPUT_DIR / "latest_timeline.json"
 FINAL_VIDEO_PATH = BASE_DIR / "final_audiobook.mp4"
 
-# 全域快取模型（避免每次按按鈕都重新載入）
 CACHED_PIPE = None
 
 DEFAULT_SCRIPT = """[Character: 亞瑟=35歲男性偵探，凌亂的深棕色短髮，銳利藍眼睛，下巴有淡淡胡渣，穿著深褐色長風衣與白色襯衫]
@@ -75,6 +84,11 @@ def get_pipeline():
     pipe.enable_vae_slicing()
     CACHED_PIPE = pipe
     return pipe
+
+def update_dimensions_from_ratio(ratio_choice: str):
+    """根據下拉選單選擇的平台比例，自動填入對應的最佳寬度與高度"""
+    w, h = ASPECT_RATIOS.get(ratio_choice, (1344, 768))
+    return w, h
 
 def parse_script_and_characters(content: str, default_duration: float = 5.0):
     characters = {}
@@ -179,9 +193,10 @@ def batch_generate_images(script_text, style_prefix, neg_prompt, width, height, 
     records = []
     gallery_items = []
     run_timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    w, h = int(width), int(height)
 
     for idx, scene_data in enumerate(scenes, start=1):
-        progress(idx / len(scenes), desc=f"正在繪製第 {idx}/{len(scenes)} 幕...")
+        progress(idx / len(scenes), desc=f"正在繪製第 {idx}/{len(scenes)} 幕 ({w}x{h})...")
         final_prompt = convert_to_sd_prompt(scene_data, style_prefix, use_ollama)
         seed = random.randint(1, 2147483647)
         generator = torch.Generator(device="cpu").manual_seed(seed)
@@ -189,8 +204,8 @@ def batch_generate_images(script_text, style_prefix, neg_prompt, width, height, 
         image = pipe(
             prompt=final_prompt,
             negative_prompt=neg_prompt,
-            width=int(width),
-            height=int(height),
+            width=w,
+            height=h,
             num_inference_steps=int(steps),
             guidance_scale=float(cfg_scale),
             generator=generator
@@ -210,7 +225,7 @@ def batch_generate_images(script_text, style_prefix, neg_prompt, width, height, 
             "seed": seed,
             "steps": int(steps),
             "cfg_scale": float(cfg_scale),
-            "resolution": f"{int(width)}x{int(height)}",
+            "resolution": f"{w}x{h}",
             "characters_present": list(scene_data["characters"].keys()),
             "director_note": scene_data["custom_note"],
             "prompt": final_prompt,
@@ -226,11 +241,10 @@ def batch_generate_images(script_text, style_prefix, neg_prompt, width, height, 
             json.dump(records, f, ensure_ascii=False, indent=4)
 
     choices = [f"第 {r['scene_index']} 幕 ({r['file_name']})" for r in records]
-    status_msg = f"🎉 完成！共生成 {len(scenes)} 張圖片。\n📜 商用授權紀錄已存檔至：{metadata_file.name}"
+    status_msg = f"🎉 完成！共生成 {len(scenes)} 張圖片（解析度 {w}x{h}）。\n📜 商用授權紀錄已存檔至：{metadata_file.name}"
     return gallery_items, status_msg, gr.update(choices=choices, value=choices[0] if choices else None)
 
 def load_scene_for_edit(choice_str):
-    """切換單張重繪下拉選單時，自動帶出該張圖的原始提示詞與秒數"""
     if not choice_str or not TIMELINE_FILE.exists():
         return "", 5.0, None
     idx = int(re.search(r"第 (\d+) 幕", choice_str).group(1))
@@ -243,7 +257,7 @@ def load_scene_for_edit(choice_str):
     return "", 5.0, None
 
 def regenerate_single_scene(choice_str, edited_prompt, new_duration, neg_prompt, width, height, steps, cfg_scale):
-    """分頁 2：針對不滿意的單張插圖進行微調重繪或修改停留秒數"""
+    """分頁 2：針對不滿意的單張插圖進行微調重繪"""
     if not choice_str or not TIMELINE_FILE.exists():
         return None, "⚠️ 請先執行批次生圖！"
 
@@ -254,12 +268,13 @@ def regenerate_single_scene(choice_str, edited_prompt, new_duration, neg_prompt,
     pipe = get_pipeline()
     seed = random.randint(1, 2147483647)
     generator = torch.Generator(device="cpu").manual_seed(seed)
+    w, h = int(width), int(height)
 
     image = pipe(
         prompt=edited_prompt,
         negative_prompt=neg_prompt,
-        width=int(width),
-        height=int(height),
+        width=w,
+        height=h,
         num_inference_steps=int(steps),
         guidance_scale=float(cfg_scale),
         generator=generator
@@ -273,6 +288,7 @@ def regenerate_single_scene(choice_str, edited_prompt, new_duration, neg_prompt,
         if r["scene_index"] == idx:
             r["prompt"] = edited_prompt
             r["duration_seconds"] = float(new_duration)
+            r["resolution"] = f"{w}x{h}"
             r["seed"] = seed
             r["timestamp"] = datetime.now().isoformat()
 
@@ -282,7 +298,7 @@ def regenerate_single_scene(choice_str, edited_prompt, new_duration, neg_prompt,
     return str(output_path), f"✅ 第 {idx} 幕重繪完成！(新 Seed: {seed}，停留秒數更新為 {new_duration} 秒)"
 
 def build_audiobook_video(audio_file, transition_sec, fps):
-    """分頁 3：將圖片與配音合成為 MP4 影片"""
+    """分頁 3：將圖片與配音合成為 MP4 影片（自動繼承圖片解析度比例）"""
     if not TIMELINE_FILE.exists():
         return None, "❌ 找不到時間軸紀錄，請先在第一分頁生成圖片！"
 
@@ -331,7 +347,8 @@ def build_audiobook_video(audio_file, transition_sec, fps):
     if audio_clip:
         audio_clip.close()
     final_video.close()
-    return str(FINAL_VIDEO_PATH), f"🎉 影片合成大功告成！總長度：{final_video.duration:.1f} 秒"
+    res_info = timeline[0].get("resolution", "自適應")
+    return str(FINAL_VIDEO_PATH), f"🎉 影片合成大功告成！輸出比例解析度：{res_info} | 總長度：{final_video.duration:.1f} 秒"
 
 # ================= 建立 Gradio 網頁介面 =================
 with gr.Blocks(title="有聲書劇本 AI 自動生圖與製片工作室", theme=gr.themes.Soft()) as demo:
@@ -343,13 +360,21 @@ with gr.Blocks(title="有聲書劇本 AI 自動生圖與製片工作室", theme=
         with gr.Tab("1️⃣ 劇本批次生成插圖"):
             with gr.Row():
                 with gr.Column(scale=5):
-                    script_input = gr.Textbox(label="有聲書劇本編輯區", value=DEFAULT_SCRIPT, lines=14)
-                    with gr.Accordion("⚙️ 進階畫風與解析度設定", open=False):
+                    script_input = gr.Textbox(label="有聲書劇本編輯區", value=DEFAULT_SCRIPT, lines=12)
+                    
+                    # 將常用平台比例直接放在主畫面，方便隨時切換
+                    ratio_dropdown = gr.Dropdown(
+                        label="📐 選擇目標平台與畫面比例（圖片與最終影片將同步採用此比例）",
+                        choices=list(ASPECT_RATIOS.keys()),
+                        value="16:9 橫式寬螢幕 - YouTube / B站 (1344x768)"
+                    )
+
+                    with gr.Accordion("⚙️ 進階畫風與微調設定", open=False):
                         style_input = gr.Textbox(label="全書統一畫風前綴", value=DEFAULT_STYLE)
                         neg_input = gr.Textbox(label="負面提示詞", value=DEFAULT_NEG)
                         with gr.Row():
-                            width_input = gr.Number(label="寬度 (Width)", value=1024)
-                            height_input = gr.Number(label="高度 (Height)", value=576)
+                            width_input = gr.Number(label="自訂寬度 (建議為 64 倍數)", value=1344)
+                            height_input = gr.Number(label="自訂高度 (建議為 64 倍數)", value=768)
                         with gr.Row():
                             steps_input = gr.Slider(label="採樣步數 (Steps)", minimum=10, maximum=40, value=25, step=1)
                             cfg_input = gr.Slider(label="提示詞引導強度 (CFG)", minimum=1.0, maximum=12.0, value=7.5, step=0.5)
@@ -358,7 +383,7 @@ with gr.Blocks(title="有聲書劇本 AI 自動生圖與製片工作室", theme=
                     gen_btn = gr.Button("🎨 開始批次生成插圖", variant="primary", size="lg")
 
                 with gr.Column(scale=5):
-                    gallery_output = gr.Gallery(label="生成結果預覽", columns=2, height=450)
+                    gallery_output = gr.Gallery(label="生成結果預覽", columns=2, height=480)
                     gen_status = gr.Textbox(label="執行狀態與商用紀錄檔資訊", interactive=False)
 
         # --- 分頁 2：單張微調重繪 ---
@@ -376,6 +401,7 @@ with gr.Blocks(title="有聲書劇本 AI 自動生圖與製片工作室", theme=
 
         # --- 分頁 3：一鍵合成 MP4 影片 ---
         with gr.Tab("3️⃣ 一鍵合成 MP4 有聲書影片"):
+            gr.Markdown("💡 **提示**：輸出影片的長寬比例會自動與分頁 1 所生成的圖片比例完全一致（例如 16:9 橫式或 9:16 直式短影音）。")
             with gr.Row():
                 with gr.Column(scale=4):
                     audio_input = gr.Audio(label="上傳配音檔 (支援 MP3 / WAV / M4A，不傳則輸出無聲影片)", type="filepath")
@@ -386,7 +412,13 @@ with gr.Blocks(title="有聲書劇本 AI 自動生圖與製片工作室", theme=
                 with gr.Column(scale=6):
                     video_output = gr.Video(label="成品影片預覽與下載")
 
-    # 綁定按鈕事件
+    # 綁定比例下拉選單連動寬高數值
+    ratio_dropdown.change(
+        fn=update_dimensions_from_ratio,
+        inputs=[ratio_dropdown],
+        outputs=[width_input, height_input]
+    )
+
     gen_btn.click(
         fn=batch_generate_images,
         inputs=[script_input, style_input, neg_input, width_input, height_input, steps_input, cfg_input, ollama_checkbox],
