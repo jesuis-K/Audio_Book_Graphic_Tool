@@ -1,542 +1,1070 @@
 import os
 import re
 import json
-import random
-import requests
-import torch
-import numpy as np
-import gradio as gr
-from PIL import Image
+import time
+import shutil
+import subprocess
 from datetime import datetime
-from pathlib import Path
-from diffusers import StableDiffusionXLPipeline, DPMSolverMultistepScheduler
-from moviepy import ImageClip, AudioFileClip, concatenate_videoclips, vfx
-from spandrel import ModelLoader
+from PIL import Image
+import torch
+import gradio as gr
+from diffusers import StableDiffusionXLPipeline, EulerDiscreteScheduler
+from basicsr.archs.rrdbnet_arch import RRDBNet
+from realesrgan import RealESRGANer
 
-# ================= 基礎設定區 =================
-MODEL_ID = "segmind/SSD-1B"
-MODEL_LICENSE = "Apache-2.0 (Commercial Use Allowed)"
+# ==========================================
+# 1. 基礎路徑與 5 格滾動存檔槽設定
+# ==========================================
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+SLOTS_ROOT = os.path.join(BASE_DIR, "output_slots")
+STATE_FILE = os.path.join(SLOTS_ROOT, "slots_state.json")
+os.makedirs(SLOTS_ROOT, exist_ok=True)
 
-# Real-ESRGAN 2倍超解析度無損放大模型 (Apache-2.0 / BSD 授權，100% 可商用，體積僅約 64MB)
-UPSCALE_MODEL_URL = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.1/RealESRGAN_x2plus.pth"
-UPSCALE_LICENSE = "BSD-3-Clause (Commercial Use Allowed)"
+NUM_SLOTS = 5
+for i in range(1, NUM_SLOTS + 1):
+    os.makedirs(os.path.join(SLOTS_ROOT, f"Slot_{i}"), exist_ok=True)
 
-OLLAMA_HOST = "localhost"
-OLLAMA_PORT = 11434
-OLLAMA_API_URL = f"http://{OLLAMA_HOST}:{OLLAMA_PORT}/api/generate"
-OLLAMA_MODEL = "qwen2.5"
 
-DEFAULT_STYLE = "masterpiece, storybook illustration, cinematic lighting, rich details, "
-DEFAULT_NEG = "lowres, bad anatomy, bad hands, text, error, missing fingers, blurry, watermark, signature, ugly"
+def load_slots_state():
+    default_state = {
+        "next_write_slot": 1,
+        "active_slot": 1,
+        "slots": {
+            str(i): {
+                "updated_at": "尚無紀錄",
+                "summary": "空白存檔槽",
+                "locked": False
+            } for i in range(1, NUM_SLOTS + 1)
+        }
+    }
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            for i in range(1, NUM_SLOTS + 1):
+                if str(i) not in data.get("slots", {}):
+                    data.setdefault("slots", {})[str(i)] = default_state["slots"][str(i)]
+            return data
+        except Exception:
+            pass
+    save_slots_state(default_state)
+    return default_state
 
-ASPECT_RATIOS = {
-    "16:9 橫式寬螢幕 - YouTube / B站 (1344x768 -> 放大後 2K)": (1344, 768),
-    "16:9 標準輕量版 - 速度快一半 (1024x576 -> 放大後 2K)": (1024, 576),
-    "9:16 直式短影音 - Shorts / Reels / TikTok (768x1344)": (768, 1344),
-    "1:1 正方形 - IG 貼文 / Podcast 封面 (1024x1024)": (1024, 1024),
-    "4:3 傳統簡報 / 平板比例 (1152x896)": (1152, 896),
-    "21:9 電影超寬銀幕 (1536x640 -> 放大後 3K)": (1536, 640),
-}
 
-BASE_DIR = Path(__file__).resolve().parent
-OUTPUT_DIR = BASE_DIR / "output_images"
-MODELS_DIR = BASE_DIR / "models"
-OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-MODELS_DIR.mkdir(parents=True, exist_ok=True)
+def save_slots_state(state):
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
 
-TIMELINE_FILE = OUTPUT_DIR / "latest_timeline.json"
-FINAL_VIDEO_PATH = BASE_DIR / "final_audiobook.mp4"
-UPSCALE_MODEL_PATH = MODELS_DIR / "RealESRGAN_x2plus.pth"
 
-CACHED_PIPE = None
-CACHED_UPSCALER = None
+def get_slot_dir(slot_id):
+    d = os.path.join(SLOTS_ROOT, f"Slot_{slot_id}")
+    os.makedirs(d, exist_ok=True)
+    return d
 
-DEFAULT_SCRIPT = """[Character: 亞瑟=35歲男性偵探，凌亂的深棕色短髮，銳利藍眼睛，下巴有淡淡胡渣，穿著深褐色長風衣與白色襯衫]
-[Character: 神秘女子=年輕女性，黑色波浪長髮，戴著蕾絲黑色半透明面紗，穿著維多利亞時代黑色長裙]
 
-深夜的倫敦街頭下著細雨，路燈在濕漉漉的鵝卵石路面上投下昏黃的光暈。亞瑟停下腳步，點燃了一根菸，眉頭緊鎖地看著前方的鐘樓。[Pic: 6]
+def get_slot_choices():
+    state = load_slots_state()
+    choices = []
+    for i in range(1, NUM_SLOTS + 1):
+        info = state["slots"][str(i)]
+        lock_tag = "🔒[已鎖定] " if info.get("locked") else ""
+        label = f"存檔 {i} | {lock_tag}{info.get('updated_at', '尚無紀錄')} - {info.get('summary', '空白存檔槽')}"
+        choices.append((label, i))
+    return choices
 
-「你遲到了十分鐘，亞瑟。」陰影中走出一位神秘女子，她手裡緊握著一個古老的黃銅懷錶，眼神充滿警惕。[Pic: 8.5 | 雙人特寫鏡頭，神秘女子手裡的發光黃銅懷錶放在畫面正中央，電影景深效果]
 
-亞瑟沒有回答，只是從口袋裡掏出一封泛黃的信件遞了過去。這段對話結束後，兩人轉身走進了各自的夜色中。"""
-# ==============================================
+def load_slot_scenes(slot_id):
+    slot_dir = get_slot_dir(slot_id)
+    meta_path = os.path.join(slot_dir, "scenes.json")
+    if os.path.exists(meta_path):
+        try:
+            with open(meta_path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return []
+    return []
 
-def get_device_name():
+
+def save_slot_scenes(slot_id, scenes):
+    slot_dir = get_slot_dir(slot_id)
+    # 統一重新編號與重命名圖片檔案，確保 001, 002... 連續無斷層
+    temp_records = []
+    for idx, sc in enumerate(scenes):
+        old_path = os.path.join(slot_dir, sc["image"])
+        tmp_name = f"tmp_reorder_{idx:03d}.png"
+        tmp_path = os.path.join(slot_dir, tmp_name)
+        if os.path.exists(old_path):
+            shutil.move(old_path, tmp_path)
+        temp_records.append((tmp_name, sc))
+
+    cleaned_scenes = []
+    for idx, (tmp_name, sc) in enumerate(temp_records, start=1):
+        new_name = f"scene_{idx:03d}.png"
+        tmp_path = os.path.join(slot_dir, tmp_name)
+        new_path = os.path.join(slot_dir, new_name)
+        if os.path.exists(tmp_path):
+            shutil.move(tmp_path, new_path)
+        cleaned_scenes.append({
+            "index": idx,
+            "image": new_name,
+            "prompt": sc.get("prompt", ""),
+            "subtitle": sc.get("subtitle", ""),
+            "duration": float(sc.get("duration", 5.0))
+        })
+
+    meta_path = os.path.join(slot_dir, "scenes.json")
+    with open(meta_path, "w", encoding="utf-8") as f:
+        json.dump(cleaned_scenes, f, ensure_ascii=False, indent=2)
+    return cleaned_scenes
+
+
+def allocate_rolling_slot(first_line_summary):
+    state = load_slots_state()
+    start_slot = state.get("next_write_slot", 1)
+    chosen_slot = None
+    for offset in range(NUM_SLOTS):
+        candidate = ((start_slot - 1 + offset) % NUM_SLOTS) + 1
+        if not state["slots"][str(candidate)].get("locked", False):
+            chosen_slot = candidate
+            break
+    if chosen_slot is None:
+        # 若 5 格全部被鎖定，強制使用 next_write_slot 並解除鎖定提示
+        chosen_slot = start_slot
+        state["slots"][str(chosen_slot)]["locked"] = False
+
+    slot_dir = get_slot_dir(chosen_slot)
+    for fn in os.listdir(slot_dir):
+        fp = os.path.join(slot_dir, fn)
+        if os.path.isfile(fp):
+            os.remove(fp)
+
+    short_summary = (first_line_summary.strip()[:18] + "...") if len(first_line_summary.strip()) > 18 else first_line_summary.strip()
+    if not short_summary:
+        short_summary = "未命名劇本"
+
+    state["slots"][str(chosen_slot)]["updated_at"] = datetime.now().strftime("%m/%d %H:%M")
+    state["slots"][str(chosen_slot)]["summary"] = short_summary
+    state["active_slot"] = chosen_slot
+    state["next_write_slot"] = (chosen_slot % NUM_SLOTS) + 1
+    save_slots_state(state)
+    return chosen_slot
+
+
+# ==========================================
+# 2. 硬體裝置與模型管理器 (含 IP-Adapter 按需載入與記憶體保護)
+# ==========================================
+def get_device():
     if torch.cuda.is_available():
         return "cuda"
     elif torch.backends.mps.is_available():
         return "mps"
     return "cpu"
 
-def get_pipeline():
-    """單例模式載入生圖模型，支援 Windows (CUDA)、macOS (MPS) 與純 CPU"""
-    global CACHED_PIPE
-    if CACHED_PIPE is not None:
-        return CACHED_PIPE
 
-    device = get_device_name()
-    dtype = torch.float16 if device == "cuda" else torch.float32
+DEVICE = get_device()
+DTYPE = torch.float16 if DEVICE in ["cuda", "mps"] else torch.float32
 
-    print(f"📦 正在初始化可商用生圖模型 {MODEL_ID} (設備: {device})...")
-    pipe = StableDiffusionXLPipeline.from_pretrained(
-        MODEL_ID,
-        torch_dtype=dtype,
-        use_safetensors=True,
-        variant="fp16"
-    )
-    pipe.scheduler = DPMSolverMultistepScheduler.from_config(
-        pipe.scheduler.config,
-        use_karras_sigmas=True
-    )
+_pipe = None
+_ip_adapter_loaded = False
+_upsampler = None
 
-    if device == "cuda":
-        pipe.enable_model_cpu_offload()
-    else:
-        pipe.to(device)
 
-    pipe.enable_attention_slicing()
-    pipe.vae.enable_slicing()
-    CACHED_PIPE = pipe
-    return pipe
+def get_pipeline(use_ip_adapter=False):
+    global _pipe, _ip_adapter_loaded
+    if _pipe is None:
+        model_id = "segmind/SSD-1B"
+        _pipe = StableDiffusionXLPipeline.from_pretrained(
+            model_id,
+            torch_dtype=DTYPE,
+            use_safetensors=True,
+            variant="fp16" if DTYPE == torch.float16 else None
+        )
+        _pipe.scheduler = EulerDiscreteScheduler.from_config(_pipe.scheduler.config)
+        # 相容新版 diffusers 的 VAE slicing 寫法
+        if hasattr(_pipe, "vae") and hasattr(_pipe.vae, "enable_slicing"):
+            _pipe.vae.enable_slicing()
+        elif hasattr(_pipe, "enable_vae_slicing"):
+            _pipe.enable_vae_slicing()
+        _pipe.to(DEVICE)
 
-def get_upscaler():
-    """單例模式載入 Real-ESRGAN 2倍超解析度放大模型 (首次自動下載約 64MB)"""
-    global CACHED_UPSCALER
-    if CACHED_UPSCALER is not None:
-        return CACHED_UPSCALER
+    if use_ip_adapter and not _ip_adapter_loaded:
+        _pipe.load_ip_adapter(
+            "h94/IP-Adapter",
+            subfolder="sdxl_models",
+            weight_name="ip-adapter_sdxl.bin"
+        )
+        _ip_adapter_loaded = True
+    elif not use_ip_adapter and _ip_adapter_loaded:
+        _pipe.unload_ip_adapter()
+        _ip_adapter_loaded = False
+        if DEVICE == "mps":
+            torch.mps.empty_cache()
+        elif DEVICE == "cuda":
+            torch.cuda.empty_cache()
 
-    if not UPSCALE_MODEL_PATH.exists():
-        print("⬇️ 首次啟用 2倍無損畫質放大，正在自動下載 RealESRGAN_x2plus.pth (約 64MB)...")
-        resp = requests.get(UPSCALE_MODEL_URL, stream=True, timeout=60)
-        resp.raise_for_status()
-        with open(UPSCALE_MODEL_PATH, "wb") as f:
-            for chunk in resp.iter_content(chunk_size=8192):
-                f.write(chunk)
-        print("✅ 放大模型下載完成！")
+    return _pipe
 
-    device = get_device_name()
-    model = ModelLoader().load_from_file(str(UPSCALE_MODEL_PATH))
-    model.eval().to(device)
-    CACHED_UPSCALER = model
-    return model
 
-def upscale_image_2x(pil_img: Image.Image) -> Image.Image:
-    """使用 Real-ESRGAN 將圖片進行 2 倍超解析度無損放大（採用分塊處理防爆顯存）"""
-    model = get_upscaler()
-    device = get_device_name()
+def release_ip_adapter_memory():
+    global _pipe, _ip_adapter_loaded
+    if _pipe is not None and _ip_adapter_loaded:
+        _pipe.unload_ip_adapter()
+        _ip_adapter_loaded = False
+    if DEVICE == "mps":
+        torch.mps.empty_cache()
+    elif DEVICE == "cuda":
+        torch.cuda.empty_cache()
 
-    img_np = np.array(pil_img.convert("RGB")).astype(np.float32) / 255.0
-    img_tensor = torch.from_numpy(img_np).permute(2, 0, 1).unsqueeze(0).to(device)
 
-    # 分塊放大處理（Tile Processing），確保低顯存顯卡或 8GB Mac 也不會記憶體溢位
-    _, _, h, w = img_tensor.shape
-    scale = 2
-    tile_size = 512
-    tile_pad = 32
-    output_tensor = torch.zeros((1, 3, h * scale, w * scale), dtype=torch.float32, device="cpu")
+def get_upsampler():
+    global _upsampler
+    if _upsampler is None:
+        weights_dir = os.path.join(BASE_DIR, "weights")
+        os.makedirs(weights_dir, exist_ok=True)
+        model_path = os.path.join(weights_dir, "RealESRGAN_x2plus.pth")
+        if not os.path.exists(model_path):
+            url = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.1/RealESRGAN_x2plus.pth"
+            torch.hub.download_url_to_file(url, model_path)
+        model = RRDBNet(num_in_ch=3, num_out_ch=3, num_feat=64, num_block=23, num_grow_ch=32, scale=2)
+        _upsampler = RealESRGANer(
+            scale=2,
+            model_path=model_path,
+            model=model,
+            tile=256,
+            tile_pad=10,
+            pre_pad=0,
+            half=(DEVICE == "cuda")
+        )
+    return _upsampler
 
-    with torch.no_grad():
-        for y in range(0, h, tile_size):
-            for x in range(0, w, tile_size):
-                ofs_x, ofs_y = x, y
-                input_start_x = max(ofs_x - tile_pad, 0)
-                input_end_x = min(ofs_x + tile_size + tile_pad, w)
-                input_start_y = max(ofs_y - tile_pad, 0)
-                input_end_y = min(ofs_y + tile_size + tile_pad, h)
 
-                input_tile = img_tensor[:, :, input_start_y:input_end_y, input_start_x:input_end_x]
-                output_tile = model(input_tile).cpu()
+def upscale_image(pil_img):
+    import numpy as np
+    import cv2
+    upsampler = get_upsampler()
+    img_np = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
+    output, _ = upsampler.enhance(img_np, outscale=2)
+    return Image.fromarray(cv2.cvtColor(output, cv2.COLOR_BGR2RGB))
 
-                output_start_x = ofs_x * scale
-                output_end_x = min(ofs_x + tile_size, w) * scale
-                output_start_y = ofs_y * scale
-                output_end_y = min(ofs_y + tile_size, h) * scale
 
-                output_start_x_tile = (ofs_x - input_start_x) * scale
-                output_end_x_tile = output_start_x_tile + (output_end_x - output_start_x)
-                output_start_y_tile = (ofs_y - input_start_y) * scale
-                output_end_y_tile = output_start_y_tile + (output_end_y - output_start_y)
-
-                output_tensor[:, :, output_start_y:output_end_y, output_start_x:output_end_x] = output_tile[
-                    :, :, output_start_y_tile:output_end_y_tile, output_start_x_tile:output_end_x_tile
-                ]
-
-    out_np = output_tensor.squeeze(0).permute(1, 2, 0).clamp(0, 1).numpy()
-    out_np = (out_np * 255.0).round().astype(np.uint8)
-    return Image.fromarray(out_np)
-
-def update_dimensions_from_ratio(ratio_choice: str):
-    w, h = ASPECT_RATIOS.get(ratio_choice, (1344, 768))
-    return w, h
-
-def parse_script_and_characters(content: str, default_duration: float = 5.0):
-    characters = {}
-    char_pattern = r"\[character\s*[:：]\s*(.*?)\s*=\s*(.*?)\]"
-    for match in re.finditer(char_pattern, content, flags=re.IGNORECASE):
-        name, desc = match.group(1).strip(), match.group(2).strip()
-        if name and desc:
-            characters[name] = desc
-
-    clean_content = re.sub(char_pattern, "", content, flags=re.IGNORECASE).strip()
-    pic_pattern = r"\[pic(?:\s*[:：]\s*(.*?))?\]"
-    tokens = re.split(pic_pattern, clean_content, flags=re.IGNORECASE | re.DOTALL)
-
-    scenes = []
-    for i in range(0, len(tokens) - 1, 2):
-        script_part = tokens[i].strip()
-        tag_inner = (tokens[i + 1] or "").strip()
-        duration = default_duration
-        custom_note = ""
-
-        if tag_inner:
-            if "|" in tag_inner:
-                left, right = [x.strip() for x in tag_inner.split("|", 1)]
-                try:
-                    duration = float(left)
-                    custom_note = right
-                except ValueError:
-                    custom_note = tag_inner
-            else:
-                try:
-                    duration = float(tag_inner)
-                except ValueError:
-                    custom_note = tag_inner
-
-        matched_chars = {}
-        combined_check = f"{script_part} {custom_note}"
-        for char_name, char_desc in characters.items():
-            if char_name in combined_check:
-                matched_chars[char_name] = char_desc
-
-        if script_part or custom_note:
-            scenes.append({
-                "script": script_part,
-                "duration": duration,
-                "custom_note": custom_note,
-                "characters": matched_chars
-            })
-
-    return characters, scenes
-
-def convert_to_sd_prompt(scene_data: dict, style_prefix: str, use_ollama: bool) -> str:
-    script_text = scene_data["script"]
-    custom_note = scene_data["custom_note"]
-    matched_chars = scene_data["characters"]
-
-    char_info_str = ""
-    if matched_chars:
-        char_lines = [f"- {name}: {desc}" for name, desc in matched_chars.items()]
-        char_info_str = "Fixed Character Appearances (MUST include their visual traits):\n" + "\n".join(char_lines) + "\n"
-
-    if not use_ollama:
-        raw_parts = [custom_note, " ".join(matched_chars.values()), script_text]
-        return style_prefix + ", ".join([p for p in raw_parts if p])
-
-    director_str = f"Director's Visual Override (HIGHEST PRIORITY): {custom_note}\n" if custom_note else ""
-    user_content = f"{char_info_str}{director_str}Story Context: {script_text}"
-
-    system_instruction = (
-        "You are an expert AI image prompt engineer. "
-        "Create an English Stable Diffusion prompt for the scene. "
-        "If Fixed Character Appearances are provided, strictly maintain their exact hair, clothing, and age traits. "
-        "Prioritize Director's Visual Override if present. "
-        "Focus ONLY on visual elements: appearance, action, expression, environment, lighting. "
-        "Output ONLY comma-separated English keywords/phrases (STRICTLY under 45 words). "
-        "Do NOT include explanations, dialogue, quotes, or markdown."
-    )
-
-    payload = {
-        "model": OLLAMA_MODEL,
-        "prompt": f"{system_instruction}\n\n{user_content}",
-        "stream": False
-    }
-
+# ==========================================
+# 3. Ollama 繁體中文提示詞翻譯最佳化
+# ==========================================
+def translate_with_ollama(text, model_name="qwen2.5"):
     try:
-        resp = requests.post(OLLAMA_API_URL, json=payload, timeout=30)
-        resp.raise_for_status()
-        english_prompt = resp.json().get("response", "").strip().replace("\n", ", ").replace('"', '')
-        return style_prefix + english_prompt
+        import urllib.request
+        prompt_instruction = (
+            "你是一位專業的 AI 繪圖提示詞專家。請將以下繁體中文（包含台灣、香港慣用語、古風武俠或現代場景）"
+            "精準轉譯為高品質的英文 Stable Diffusion XL 繪圖標籤（Comma-separated English tags）。"
+            "只輸出英文提示詞本身，不要輸出任何解釋、引號或中文：
+
+"
+            f"{text}"
+        )
+        payload = json.dumps({
+            "model": model_name,
+            "prompt": prompt_instruction,
+            "stream": False
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            "http://localhost:11434/api/generate",
+            data=payload,
+            headers={"Content-Type": "application/json"}
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            res_data = json.loads(resp.read().decode("utf-8"))
+            translated = res_data.get("response", "").strip()
+            return translated if translated else text
     except Exception:
-        fallback = f"{custom_note}, {script_text}" if custom_note else script_text
-        return style_prefix + fallback
+        return text
 
-def batch_generate_images(script_text, style_prefix, neg_prompt, width, height, steps, cfg_scale, use_ollama, use_upscale, progress=gr.Progress()):
-    """分頁 1：批次解析劇本並生成所有插圖（支援 2 倍無損畫質放大）"""
-    characters, scenes = parse_script_and_characters(script_text)
-    if not scenes:
-        return [], "⚠️ 劇本中未偵測到任何 [Pic] 標記，請檢查語法！", gr.update(choices=[])
 
-    progress(0.05, desc="正在載入 AI 模型（首次執行需下載模型檔）...")
-    pipe = get_pipeline()
+# ==========================================
+# 4. 劇本解析與生圖邏輯
+# ==========================================
+def parse_script_lines(script_text):
+    """
+    支援格式：
+    1. [6秒] 倫敦雨夜，亞瑟站在路燈下抽菸 | 字幕台詞(選填)
+    2. 6s | 倫敦雨夜的街頭
+    3. 純文字一行一幕（預設 5 秒，該行文字同時作為字幕）
+    """
+    scenes = []
+    for raw_line in script_text.strip().splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        duration = 5.0
+        subtitle = ""
+        desc = line
 
-    records = []
-    gallery_items = []
-    run_timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    w, h = int(width), int(height)
+        # 擷取開頭時間標記，例如 [6秒] 或 [6s] 或 (5.5秒)
+        m = re.match(r"^[\[\(（](\d+(?:\.\d+)?)\s*(?:秒|s|sec)?[\]\)）]\s*(.*)$", line, re.IGNORECASE)
+        if m:
+            duration = float(m.group(1))
+            desc = m.group(2).strip()
 
-    for idx, scene_data in enumerate(scenes, start=1):
-        progress((idx - 0.5) / len(scenes), desc=f"正在繪製第 {idx}/{len(scenes)} 幕 ({w}x{h})...")
-        final_prompt = convert_to_sd_prompt(scene_data, style_prefix, use_ollama)
-        seed = random.randint(1, 2147483647)
-        generator = torch.Generator(device="cpu").manual_seed(seed)
+        # 若用 | 分隔「畫面描述 | 字幕台詞」
+        if "|" in desc:
+            parts = desc.split("|", 1)
+            desc = parts[0].strip()
+            subtitle = parts[1].strip()
+        else:
+            subtitle = desc
 
-        image = pipe(
-            prompt=final_prompt,
-            negative_prompt=neg_prompt,
-            width=w,
-            height=h,
-            num_inference_steps=int(steps),
-            guidance_scale=float(cfg_scale),
-            generator=generator
-        ).images[0]
+        scenes.append({
+            "raw_desc": desc,
+            "subtitle": subtitle,
+            "duration": duration
+        })
+    return scenes
 
-        if use_upscale:
-            progress(idx / len(scenes), desc=f"正在進行第 {idx}/{len(scenes)} 幕 2倍無損畫質放大 (升級 2K/4K)...")
-            image = upscale_image_2x(image)
 
-        final_w, final_h = image.size
-        file_name = f"scene_{idx:03d}.png"
-        output_path = OUTPUT_DIR / file_name
-        image.save(output_path)
+def get_resolution_from_aspect(aspect_ratio):
+    if aspect_ratio == "9:16 直屏 (Shorts / Reels)":
+        return 768, 1344
+    elif aspect_ratio == "1:1 正方形 (IG / 封面)":
+        return 1024, 1024
+    return 1344, 768  # 預設 16:9 橫屏
 
-        record_entry = {
-            "scene_index": idx,
-            "file_name": file_name,
-            "duration_seconds": scene_data["duration"],
-            "timestamp": datetime.now().isoformat(),
-            "model_id": MODEL_ID,
-            "license": MODEL_LICENSE,
-            "upscaled_2x": bool(use_upscale),
-            "upscale_license": UPSCALE_LICENSE if use_upscale else "N/A",
-            "seed": seed,
-            "steps": int(steps),
-            "cfg_scale": float(cfg_scale),
-            "resolution": f"{final_w}x{final_h}",
-            "characters_present": list(scene_data["characters"].keys()),
-            "director_note": scene_data["custom_note"],
-            "prompt": final_prompt,
-            "negative_prompt": neg_prompt,
-            "original_script": scene_data["script"]
-        }
-        records.append(record_entry)
-        gallery_items.append((str(output_path), f"第 {idx} 幕 ({scene_data['duration']}秒 | {final_w}x{final_h})"))
 
-    metadata_file = OUTPUT_DIR / f"records_{run_timestamp}.json"
-    for target_path in (metadata_file, TIMELINE_FILE):
-        with open(target_path, "w", encoding="utf-8") as f:
-            json.dump(records, f, ensure_ascii=False, indent=4)
+def generate_single_pil(
+    prompt,
+    negative_prompt,
+    width,
+    height,
+    steps,
+    seed,
+    use_upscale,
+    style_ref_img=None,
+    ip_scale=0.6
+):
+    use_ip = style_ref_img is not None
+    pipe = get_pipeline(use_ip_adapter=use_ip)
 
-    choices = [f"第 {r['scene_index']} 幕 ({r['file_name']})" for r in records]
-    final_res = records[0]["resolution"] if records else f"{w}x{h}"
-    status_msg = f"🎉 完成！共生成 {len(scenes)} 張圖片（最終輸出解析度：{final_res}）。\n📜 商用授權紀錄已存檔至：{metadata_file.name}"
-    return gallery_items, status_msg, gr.update(choices=choices, value=choices[0] if choices else None)
+    generator = None
+    if seed is not None and int(seed) >= 0:
+        generator = torch.Generator(device="cpu").manual_seed(int(seed))
 
-def load_scene_for_edit(choice_str):
-    if not choice_str or not TIMELINE_FILE.exists():
-        return "", 5.0, None
-    idx = int(re.search(r"第 (\d+) 幕", choice_str).group(1))
-    with open(TIMELINE_FILE, "r", encoding="utf-8") as f:
-        records = json.load(f)
-    for r in records:
-        if r["scene_index"] == idx:
-            img_path = OUTPUT_DIR / r["file_name"]
-            return r["prompt"], r["duration_seconds"], str(img_path) if img_path.exists() else None
-    return "", 5.0, None
-
-def regenerate_single_scene(choice_str, edited_prompt, new_duration, neg_prompt, width, height, steps, cfg_scale, use_upscale):
-    """分頁 2：針對不滿意的單張插圖進行微調重繪"""
-    if not choice_str or not TIMELINE_FILE.exists():
-        return None, "⚠️ 請先執行批次生圖！"
-
-    idx = int(re.search(r"第 (\d+) 幕", choice_str).group(1))
-    with open(TIMELINE_FILE, "r", encoding="utf-8") as f:
-        records = json.load(f)
-
-    pipe = get_pipeline()
-    seed = random.randint(1, 2147483647)
-    generator = torch.Generator(device="cpu").manual_seed(seed)
-    w, h = int(width), int(height)
-
-    image = pipe(
-        prompt=edited_prompt,
-        negative_prompt=neg_prompt,
-        width=w,
-        height=h,
+    kwargs = dict(
+        prompt=prompt,
+        negative_prompt=negative_prompt,
+        width=width,
+        height=height,
         num_inference_steps=int(steps),
-        guidance_scale=float(cfg_scale),
+        guidance_scale=7.5,
         generator=generator
-    ).images[0]
+    )
+
+    if use_ip:
+        pipe.set_ip_adapter_scale(float(ip_scale))
+        ref_pil = style_ref_img.convert("RGB") if isinstance(style_ref_img, Image.Image) else Image.open(style_ref_img).convert("RGB")
+        kwargs["ip_adapter_image"] = ref_pil
+
+    result = pipe(**kwargs).images[0]
 
     if use_upscale:
-        image = upscale_image_2x(image)
+        # 放大前卸載 IP-Adapter 保護 Mac 記憶體
+        if use_ip:
+            release_ip_adapter_memory()
+        result = upscale_image(result)
 
-    final_w, final_h = image.size
-    file_name = f"scene_{idx:03d}.png"
-    output_path = OUTPUT_DIR / file_name
-    image.save(output_path)
+    return result
 
-    for r in records:
-        if r["scene_index"] == idx:
-            r["prompt"] = edited_prompt
-            r["duration_seconds"] = float(new_duration)
-            r["upscaled_2x"] = bool(use_upscale)
-            r["resolution"] = f"{final_w}x{final_h}"
-            r["seed"] = seed
-            r["timestamp"] = datetime.now().isoformat()
 
-    with open(TIMELINE_FILE, "w", encoding="utf-8") as f:
-        json.dump(records, f, ensure_ascii=False, indent=4)
+def batch_generate_images(
+    script_text,
+    style_prefix,
+    character_lock,
+    negative_prompt,
+    aspect_ratio,
+    steps,
+    seed,
+    use_ollama,
+    ollama_model,
+    use_upscale,
+    style_ref_img,
+    ip_scale,
+    progress=gr.Progress()
+):
+    parsed = parse_script_lines(script_text)
+    if not parsed:
+        return "⚠️ 請先輸入劇本內容！", gr.update(), [], gr.update()
 
-    return str(output_path), f"✅ 第 {idx} 幕重繪完成！(解析度：{final_w}x{final_h} | 新 Seed: {seed} | 停留 {new_duration} 秒)"
+    first_summary = parsed[0]["subtitle"] or parsed[0]["raw_desc"]
+    slot_id = allocate_rolling_slot(first_summary)
+    slot_dir = get_slot_dir(slot_id)
+    width, height = get_resolution_from_aspect(aspect_ratio)
 
-def build_audiobook_video(audio_file, transition_sec, fps):
-    """分頁 3：將圖片與配音合成為 MP4 影片"""
-    if not TIMELINE_FILE.exists():
-        return None, "❌ 找不到時間軸紀錄，請先在第一分頁生成圖片！"
+    scenes_data = []
+    total = len(parsed)
 
-    with open(TIMELINE_FILE, "r", encoding="utf-8") as f:
-        timeline = json.load(f)
+    for idx, item in enumerate(parsed, start=1):
+        progress((idx - 1) / total, desc=f"正在生成第 {idx}/{total} 幕...")
+        scene_desc = item["raw_desc"]
+        if use_ollama:
+            scene_desc = translate_with_ollama(scene_desc, ollama_model)
 
-    if not timeline:
-        return None, "❌ 時間軸資料為空。"
+        prompt_parts = [p.strip() for p in [style_prefix, character_lock, scene_desc] if p and p.strip()]
+        full_prompt = ", ".join(prompt_parts)
 
-    audio_clip = None
-    if audio_file is not None:
-        audio_clip = AudioFileClip(audio_file)
-        total_audio_duration = audio_clip.duration
-        planned_duration = sum(item.get("duration_seconds", 5.0) for item in timeline)
-        if total_audio_duration > planned_duration:
-            timeline[-1]["duration_seconds"] += (total_audio_duration - planned_duration)
+        cur_seed = (int(seed) + idx - 1) if (seed is not None and int(seed) >= 0) else -1
+        img = generate_single_pil(
+            prompt=full_prompt,
+            negative_prompt=negative_prompt,
+            width=width,
+            height=height,
+            steps=steps,
+            seed=cur_seed,
+            use_upscale=use_upscale,
+            style_ref_img=style_ref_img,
+            ip_scale=ip_scale
+        )
 
-    clips = []
-    trans = float(transition_sec)
-    for idx, item in enumerate(timeline):
-        img_path = OUTPUT_DIR / item["file_name"]
-        dur = float(item.get("duration_seconds", 5.0))
-        if not img_path.exists():
-            return None, f"❌ 缺少圖片檔案：{item['file_name']}"
+        img_name = f"scene_{idx:03d}.png"
+        img.save(os.path.join(slot_dir, img_name))
+        scenes_data.append({
+            "index": idx,
+            "image": img_name,
+            "prompt": full_prompt,
+            "subtitle": item["subtitle"],
+            "duration": item["duration"]
+        })
 
-        clip = ImageClip(str(img_path)).with_duration(dur)
-        if idx > 0 and trans > 0 and dur > trans * 2:
-            clip = clip.with_effects([vfx.CrossFadeIn(trans)])
-        clips.append(clip)
+    release_ip_adapter_memory()
+    save_slot_scenes(slot_id, scenes_data)
 
-    padding = -trans if (len(clips) > 1 and trans > 0) else 0
-    final_video = concatenate_videoclips(clips, method="compose", padding=padding)
+    gallery_items = build_gallery_items(slot_id)
+    scene_choices = build_scene_dropdown_choices(slot_id)
+    status_msg = f"✅ 批次生成完成！已自動存入【存檔 {slot_id}】，共 {total} 幕。"
+    return status_msg, gr.update(choices=get_slot_choices(), value=slot_id), gallery_items, gr.update(choices=scene_choices, value=1 if scene_choices else None)
 
-    if audio_clip:
-        final_video = final_video.with_duration(max(final_video.duration, audio_clip.duration))
-        final_video = final_video.with_audio(audio_clip)
 
-    final_video.write_videofile(
-        str(FINAL_VIDEO_PATH),
-        fps=int(fps),
-        codec="libx264",
-        audio_codec="aac",
-        threads=4
+# ==========================================
+# 5. 分鏡剪輯台輔助函式 (預覽牆、重繪、覆蓋、插入、刪除、調換順序)
+# ==========================================
+def build_gallery_items(slot_id):
+    slot_dir = get_slot_dir(slot_id)
+    scenes = load_slot_scenes(slot_id)
+    items = []
+    for sc in scenes:
+        img_path = os.path.join(slot_dir, sc["image"])
+        if os.path.exists(img_path):
+            caption = f"第 {sc['index']} 幕 ({sc['duration']}秒) | {sc.get('subtitle', '')[:15]}"
+            items.append((img_path, caption))
+    return items
+
+
+def build_scene_dropdown_choices(slot_id):
+    scenes = load_slot_scenes(slot_id)
+    return [(f"第 {sc['index']} 幕 ({sc['image']}) - {sc['duration']}秒", sc["index"]) for sc in scenes]
+
+
+def on_slot_change(slot_id):
+    state = load_slots_state()
+    state["active_slot"] = int(slot_id)
+    save_slots_state(state)
+    is_locked = state["slots"][str(slot_id)].get("locked", False)
+    gallery = build_gallery_items(slot_id)
+    choices = build_scene_dropdown_choices(slot_id)
+    first_val = 1 if choices else None
+    p, s, d, img = load_single_scene_detail(slot_id, first_val)
+    return is_locked, gallery, gr.update(choices=choices, value=first_val), p, s, d, img
+
+
+def on_toggle_lock(slot_id, locked):
+    state = load_slots_state()
+    state["slots"][str(slot_id)]["locked"] = bool(locked)
+    save_slots_state(state)
+    return gr.update(choices=get_slot_choices(), value=slot_id)
+
+
+def load_single_scene_detail(slot_id, scene_idx):
+    if not scene_idx:
+        return "", "", 5.0, None
+    slot_dir = get_slot_dir(slot_id)
+    scenes = load_slot_scenes(slot_id)
+    for sc in scenes:
+        if sc["index"] == int(scene_idx):
+            img_path = os.path.join(slot_dir, sc["image"])
+            return sc.get("prompt", ""), sc.get("subtitle", ""), sc.get("duration", 5.0), img_path if os.path.exists(img_path) else None
+    return "", "", 5.0, None
+
+
+def regenerate_single_scene(
+    slot_id,
+    scene_idx,
+    prompt,
+    subtitle,
+    duration,
+    negative_prompt,
+    aspect_ratio,
+    steps,
+    seed,
+    use_upscale,
+    style_ref_img,
+    ip_scale
+):
+    if not scene_idx:
+        return "⚠️ 請先選擇幕數", [], gr.update(), None
+    slot_dir = get_slot_dir(slot_id)
+    scenes = load_slot_scenes(slot_id)
+    idx = int(scene_idx) - 1
+    if idx < 0 or idx >= len(scenes):
+        return "⚠️ 幕數無效", [], gr.update(), None
+
+    width, height = get_resolution_from_aspect(aspect_ratio)
+    img = generate_single_pil(
+        prompt=prompt,
+        negative_prompt=negative_prompt,
+        width=width,
+        height=height,
+        steps=steps,
+        seed=seed,
+        use_upscale=use_upscale,
+        style_ref_img=style_ref_img,
+        ip_scale=ip_scale
+    )
+    release_ip_adapter_memory()
+
+    img_path = os.path.join(slot_dir, scenes[idx]["image"])
+    img.save(img_path)
+    scenes[idx]["prompt"] = prompt
+    scenes[idx]["subtitle"] = subtitle
+    scenes[idx]["duration"] = float(duration)
+    save_slot_scenes(slot_id, scenes)
+
+    return (
+        f"✅ 第 {scene_idx} 幕已重新生成並儲存！",
+        build_gallery_items(slot_id),
+        gr.update(choices=build_scene_dropdown_choices(slot_id), value=int(scene_idx)),
+        img_path
     )
 
-    if audio_clip:
-        audio_clip.close()
-    final_video.close()
-    res_info = timeline[0].get("resolution", "自適應")
-    return str(FINAL_VIDEO_PATH), f"🎉 影片合成大功告成！輸出解析度：{res_info} | 總長度：{final_video.duration:.1f} 秒"
 
-# ================= 建立 Gradio 網頁介面 =================
-with gr.Blocks(title="有聲書劇本 AI 自動生圖與製片工作室", theme=gr.themes.Soft()) as demo:
-    gr.Markdown("# 🎬 有聲書劇本 AI 自動生圖與製片工作室（可商用）")
-    gr.Markdown("底層模型：`segmind/SSD-1B` (Apache 2.0) + `Real-ESRGAN x2plus` (BSD-3-Clause) | 支援 `[Character: 名字=外貌]` 與 `[Pic: 秒數 | 補充描述]`")
+def update_scene_meta_only(slot_id, scene_idx, prompt, subtitle, duration):
+    if not scene_idx:
+        return "⚠️ 請先選擇幕數", [], gr.update()
+    scenes = load_slot_scenes(slot_id)
+    idx = int(scene_idx) - 1
+    if 0 <= idx < len(scenes):
+        scenes[idx]["prompt"] = prompt
+        scenes[idx]["subtitle"] = subtitle
+        scenes[idx]["duration"] = float(duration)
+        save_slot_scenes(slot_id, scenes)
+    return (
+        f"✅ 已儲存第 {scene_idx} 幕的文字與秒數設定！",
+        build_gallery_items(slot_id),
+        gr.update(choices=build_scene_dropdown_choices(slot_id), value=int(scene_idx))
+    )
 
-    with gr.Tabs():
-        # --- 分頁 1：劇本批次生圖 ---
-        with gr.Tab("1️⃣ 劇本批次生成插圖"):
-            with gr.Row():
-                with gr.Column(scale=5):
-                    script_input = gr.Textbox(label="有聲書劇本編輯區", value=DEFAULT_SCRIPT, lines=11)
-                    
-                    ratio_dropdown = gr.Dropdown(
-                        label="📐 選擇目標平台與畫面比例",
-                        choices=list(ASPECT_RATIOS.keys()),
-                        value="16:9 橫式寬螢幕 - YouTube / B站 (1344x768 -> 放大後 2K)"
-                    )
 
-                    upscale_checkbox = gr.Checkbox(
-                        label="✨ 啟用 Real-ESRGAN 2倍無損畫質放大（升級 2K/4K 銳利細節，約增加 1~2 秒/張）",
-                        value=True
-                    )
+def replace_scene_with_upload(slot_id, scene_idx, uploaded_img, subtitle, duration):
+    if not scene_idx or uploaded_img is None:
+        return "⚠️ 請先選擇幕數並上傳圖片！", [], gr.update(), None
+    slot_dir = get_slot_dir(slot_id)
+    scenes = load_slot_scenes(slot_id)
+    idx = int(scene_idx) - 1
+    if idx < 0 or idx >= len(scenes):
+        return "⚠️ 幕數無效", [], gr.update(), None
 
-                    with gr.Accordion("⚙️ 進階畫風與微調設定", open=False):
-                        style_input = gr.Textbox(label="全書統一畫風前綴", value=DEFAULT_STYLE)
-                        neg_input = gr.Textbox(label="負面提示詞", value=DEFAULT_NEG)
+    pil_img = uploaded_img.convert("RGB") if isinstance(uploaded_img, Image.Image) else Image.open(uploaded_img).convert("RGB")
+    img_path = os.path.join(slot_dir, scenes[idx]["image"])
+    pil_img.save(img_path)
+
+    scenes[idx]["subtitle"] = subtitle
+    scenes[idx]["duration"] = float(duration)
+    save_slot_scenes(slot_id, scenes)
+
+    return (
+        f"✅ 已用自訂圖片覆蓋第 {scene_idx} 幕！",
+        build_gallery_items(slot_id),
+        gr.update(choices=build_scene_dropdown_choices(slot_id), value=int(scene_idx)),
+        img_path
+    )
+
+
+def insert_new_scene_after(slot_id, scene_idx, uploaded_img, new_prompt, new_subtitle, new_duration, negative_prompt, aspect_ratio, steps, seed, use_upscale):
+    slot_dir = get_slot_dir(slot_id)
+    scenes = load_slot_scenes(slot_id)
+    insert_pos = int(scene_idx) if scene_idx else len(scenes)
+
+    if uploaded_img is not None:
+        pil_img = uploaded_img.convert("RGB") if isinstance(uploaded_img, Image.Image) else Image.open(uploaded_img).convert("RGB")
+    elif new_prompt and new_prompt.strip():
+        width, height = get_resolution_from_aspect(aspect_ratio)
+        pil_img = generate_single_pil(
+            prompt=new_prompt.strip(),
+            negative_prompt=negative_prompt,
+            width=width,
+            height=height,
+            steps=steps,
+            seed=seed,
+            use_upscale=use_upscale
+        )
+    else:
+        return "⚠️ 請上傳圖片，或輸入提示詞以生成新插入的一幕！", [], gr.update(), None
+
+    temp_new_name = f"inserted_{int(time.time()*1000)}.png"
+    pil_img.save(os.path.join(slot_dir, temp_new_name))
+
+    new_scene_entry = {
+        "index": insert_pos + 1,
+        "image": temp_new_name,
+        "prompt": new_prompt or "自訂上傳圖片",
+        "subtitle": new_subtitle or "",
+        "duration": float(new_duration or 5.0)
+    }
+    scenes.insert(insert_pos, new_scene_entry)
+    scenes = save_slot_scenes(slot_id, scenes)
+    new_idx = insert_pos + 1
+    new_img_path = os.path.join(slot_dir, f"scene_{new_idx:03d}.png")
+
+    return (
+        f"✅ 已在第 {insert_pos} 幕之後成功插入新畫面（現在為第 {new_idx} 幕）！",
+        build_gallery_items(slot_id),
+        gr.update(choices=build_scene_dropdown_choices(slot_id), value=new_idx),
+        new_img_path
+    )
+
+
+def delete_single_scene(slot_id, scene_idx):
+    if not scene_idx:
+        return "⚠️ 請先選擇要刪除的幕數！", [], gr.update(), "", "", 5.0, None
+    slot_dir = get_slot_dir(slot_id)
+    scenes = load_slot_scenes(slot_id)
+    idx = int(scene_idx) - 1
+    if idx < 0 or idx >= len(scenes):
+        return "⚠️ 幕數無效", [], gr.update(), "", "", 5.0, None
+
+    target_img = os.path.join(slot_dir, scenes[idx]["image"])
+    if os.path.exists(target_img):
+        os.remove(target_img)
+
+    scenes.pop(idx)
+    scenes = save_slot_scenes(slot_id, scenes)
+
+    choices = build_scene_dropdown_choices(slot_id)
+    next_val = min(int(scene_idx), len(scenes)) if scenes else None
+    p, s, d, img = load_single_scene_detail(slot_id, next_val)
+
+    return (
+        f"🗑️ 已刪除第 {scene_idx} 幕，後續幕數已自動遞補對齊！",
+        build_gallery_items(slot_id),
+        gr.update(choices=choices, value=next_val),
+        p, s, d, img
+    )
+
+
+def move_scene_order(slot_id, scene_idx, direction):
+    if not scene_idx:
+        return "⚠️ 請先選擇要調整順序的幕數！", [], gr.update()
+    scenes = load_slot_scenes(slot_id)
+    idx = int(scene_idx) - 1
+    target_idx = idx - 1 if direction == "up" else idx + 1
+
+    if target_idx < 0 or target_idx >= len(scenes):
+        return "⚠️ 已經在最前面或最後面，無法再移動！", build_gallery_items(slot_id), gr.update()
+
+    scenes[idx], scenes[target_idx] = scenes[target_idx], scenes[idx]
+    save_slot_scenes(slot_id, scenes)
+    new_scene_num = target_idx + 1
+
+    return (
+        f"✅ 已將原本第 {scene_idx} 幕移動至第 {new_scene_num} 幕！",
+        build_gallery_items(slot_id),
+        gr.update(choices=build_scene_dropdown_choices(slot_id), value=new_scene_num)
+    )
+
+
+# ==========================================
+# 6. 影片合成 (支援 Ken Burns 動態運鏡 & 自動燒錄字幕)
+# ==========================================
+def format_srt_time(seconds):
+    hrs = int(seconds // 3600)
+    mins = int((seconds % 3600) // 60)
+    secs = int(seconds % 60)
+    millis = int(round((seconds - int(seconds)) * 1000))
+    return f"{hrs:02d}:{mins:02d}:{secs:02d},{millis:03d}"
+
+
+def build_srt_from_scenes(scenes, srt_path):
+    cur_t = 0.0
+    lines = []
+    for i, sc in enumerate(scenes, start=1):
+        dur = float(sc.get("duration", 5.0))
+        sub = sc.get("subtitle", "").strip()
+        if sub:
+            lines.append(f"{i}")
+            lines.append(f"{format_srt_time(cur_t)} --> {format_srt_time(cur_t + dur)}")
+            lines.append(sub)
+            lines.append("")
+        cur_t += dur
+    with open(srt_path, "w", encoding="utf-8") as f:
+        f.write("
+".join(lines))
+    return len(lines) > 0
+
+
+def render_final_video(
+    slot_id,
+    audio_file,
+    enable_ken_burns,
+    enable_subtitles,
+    external_srt_file,
+    subtitle_font_size,
+    fps=30
+):
+    slot_dir = get_slot_dir(slot_id)
+    scenes = load_slot_scenes(slot_id)
+    if not scenes:
+        return "⚠️ 目前選中的存檔槽沒有任何圖片，請先生成或上傳圖片！", None
+
+    # 讀取第一張圖取得輸出解析度
+    first_img_path = os.path.join(slot_dir, scenes[0]["image"])
+    with Image.open(first_img_path) as im:
+        out_w, out_h = im.size
+        # 確保寬高為偶數以符合 H.264 編碼規範
+        out_w = out_w - (out_w % 2)
+        out_h = out_h - (out_h % 2)
+
+    clip_paths = []
+    for idx, sc in enumerate(scenes):
+        img_path = os.path.join(slot_dir, sc["image"])
+        if not os.path.exists(img_path):
+            continue
+        dur = float(sc.get("duration", 5.0))
+        frames = max(1, int(round(dur * fps)))
+        clip_path = os.path.join(slot_dir, f"_clip_{idx:03d}.mp4")
+
+        if enable_ken_burns:
+            # 交替使用緩慢推進 (Zoom In) 與緩慢拉遠 (Zoom Out)
+            if idx % 2 == 0:
+                z_expr = "min(zoom+0.0008,1.15)"
+            else:
+                z_expr = "if(lte(zoom,1.0),1.15,max(1.001,zoom-0.0008))"
+            vf = (
+                f"scale={out_w*2}:{out_h*2}:force_original_aspect_ratio=increase,"
+                f"crop={out_w*2}:{out_h*2},"
+                f"zoompan=z='{z_expr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={out_w}x{out_h}:fps={fps},"
+                f"format=yuv420p"
+            )
+        else:
+            vf = (
+                f"scale={out_w}:{out_h}:force_original_aspect_ratio=decrease,"
+                f"pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2,"
+                f"format=yuv420p"
+            )
+
+        cmd = [
+            "ffmpeg", "-y",
+            "-loop", "1",
+            "-t", str(dur),
+            "-i", img_path,
+            "-vf", vf,
+            "-r", str(fps),
+            "-c:v", "libx264",
+            "-pix_fmt", "yuv420p",
+            clip_path
+        ]
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        clip_paths.append(clip_path)
+
+    if not clip_paths:
+        return "⚠️ 找不到可用的圖片檔案。", None
+
+    concat_list_path = os.path.join(slot_dir, "_concat.txt")
+    with open(concat_list_path, "w", encoding="utf-8") as f:
+        for cp in clip_paths:
+            f.write(f"file '{cp}'
+")
+
+    merged_silent_video = os.path.join(slot_dir, "_merged_silent.mp4")
+    subprocess.run([
+        "ffmpeg", "-y", "-f", "concat", "-safe", "0",
+        "-i", concat_list_path, "-c", "copy", merged_silent_video
+    ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    # 處理字幕
+    subtitled_video = merged_silent_video
+    if enable_subtitles:
+        srt_to_use = None
+        if external_srt_file is not None:
+            srt_to_use = external_srt_file
+        else:
+            auto_srt = os.path.join(slot_dir, "auto_subtitles.srt")
+            if build_srt_from_scenes(scenes, auto_srt):
+                srt_to_use = auto_srt
+
+        if srt_to_use and os.path.exists(srt_to_use):
+            subtitled_video = os.path.join(slot_dir, "_merged_subtitled.mp4")
+            escaped_srt = srt_to_use.replace("\", "/").replace(":", "\:")
+            style_str = f"FontSize={int(subtitle_font_size)},PrimaryColour=&H00FFFFFF,BackColour=&H80000000,BorderStyle=4,Outline=1,MarginV=28"
+            subprocess.run([
+                "ffmpeg", "-y",
+                "-i", merged_silent_video,
+                "-vf", f"subtitles='{escaped_srt}':force_style='{style_str}'",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                subtitled_video
+            ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    final_output = os.path.join(slot_dir, f"audiobook_slot{slot_id}_{datetime.now().strftime('%H%M%S')}.mp4")
+
+    if audio_file is not None and os.path.exists(audio_file):
+        subprocess.run([
+            "ffmpeg", "-y",
+            "-i", subtitled_video,
+            "-i", audio_file,
+            "-c:v", "copy",
+            "-c:a", "aac",
+            "-b:a", "192k",
+            "-shortest",
+            final_output
+        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        shutil.copy(subtitled_video, final_output)
+
+    # 清理暫存片段
+    for cp in clip_paths:
+        if os.path.exists(cp):
+            os.remove(cp)
+    for tmpf in [concat_list_path, merged_silent_video]:
+        if os.path.exists(tmpf):
+            os.remove(tmpf)
+
+    return f"✅ 影片合成完成！（存檔 {slot_id}）", final_output
+
+
+# ==========================================
+# 7. Gradio 網頁介面建構
+# ==========================================
+def create_ui():
+    init_state = load_slots_state()
+    init_slot = init_state.get("active_slot", 1)
+
+    with gr.Blocks(title="有聲書劇本 AI 自動生圖與製片 2.0", theme=gr.themes.Soft()) as demo:
+        gr.Markdown("# 🎬 有聲書劇本 AI 自動生圖與製片 2.0")
+        gr.Markdown("底層模型：`segmind/SSD-1B` + `IP-Adapter SDXL` + `Real-ESRGAN x2plus`")
+
+        # 頂部全局 5 格滾動存檔列
+        with gr.Row():
+            slot_dropdown = gr.Dropdown(
+                label="💾 5 格滾動式自動存檔槽（選擇要查看或編輯的存檔）",
+                choices=get_slot_choices(),
+                value=init_slot,
+                scale=4
+            )
+            slot_lock_checkbox = gr.Checkbox(
+                label="🔒 鎖定此存檔（防止批次生成時被自動滾動覆蓋）",
+                value=init_state["slots"][str(init_slot)].get("locked", False),
+                scale=2
+            )
+
+        with gr.Tabs():
+            # ------------------------------------------
+            # 分頁 1：劇本批次生成插圖
+            # ------------------------------------------
+            with gr.Tab("1️⃣ 劇本批次生成插圖"):
+                with gr.Row():
+                    with gr.Column(scale=3):
+                        script_input = gr.Textbox(
+                            label="劇本輸入（每行一幕，支援格式：[秒數] 畫面描述 | 字幕台詞）",
+                            lines=10,
+                            placeholder="[6秒] 倫敦雨夜，昏黃路燈下的濕漉石板路，亞瑟穿著深色風衣抽菸 | 倫敦的雨夜總是特別漫長。
+[5秒] 亞瑟抬頭望向遠處陰暗的鐘樓 | 他知道今晚註定不會平靜。"
+                        )
                         with gr.Row():
-                            width_input = gr.Number(label="基礎寬度 (建議為 64 倍數)", value=1344)
-                            height_input = gr.Number(label="基礎高度 (建議為 64 倍數)", value=768)
+                            style_prefix_input = gr.Textbox(
+                                label="🎨 全局畫風前綴鎖定",
+                                value="masterpiece, storybook illustration, cinematic lighting, rich details",
+                                placeholder="例如：watercolor storybook illustration, warm lighting"
+                            )
+                            char_lock_input = gr.Textbox(
+                                label="👤 全局主角外觀描述鎖定",
+                                placeholder="例如：Arthur, disheveled brown hair, sharp blue eyes, dark brown trench coat"
+                            )
+                        neg_prompt_input = gr.Textbox(
+                            label="負面提示詞（避免出現的元素）",
+                            value="blurry, low quality, deformed, ugly, text, watermark, signature, extra limbs"
+                        )
+
+                    with gr.Column(scale=2):
+                        style_ref_image = gr.Image(
+                            label="🖼️ 上傳風格參考圖片（IP-Adapter 風格遷移，選填）",
+                            type="pil"
+                        )
+                        ip_adapter_scale = gr.Slider(
+                            label="風格參考權重（越高越貼近參考圖畫風）",
+                            minimum=0.0, maximum=1.0, value=0.6, step=0.05
+                        )
+                        aspect_ratio_radio = gr.Radio(
+                            label="📐 畫面比例",
+                            choices=["16:9 橫屏 (YouTube / 電腦)", "9:16 直屏 (Shorts / Reels)", "1:1 正方形 (IG / 封面)"],
+                            value="16:9 橫屏 (YouTube / 電腦)"
+                        )
                         with gr.Row():
-                            steps_input = gr.Slider(label="採樣步數 (Steps)", minimum=10, maximum=40, value=25, step=1)
-                            cfg_input = gr.Slider(label="提示詞引導強度 (CFG)", minimum=1.0, maximum=12.0, value=7.5, step=0.5)
-                        ollama_checkbox = gr.Checkbox(label="啟用本機 Ollama (qwen2.5) 自動提煉英文繪圖詞", value=True)
+                            steps_slider = gr.Slider(label="採樣步數 (Steps)", minimum=15, maximum=40, value=25, step=1)
+                            seed_input = gr.Number(label="固定種子碼 (-1為隨機)", value=42, precision=0)
+                        with gr.Row():
+                            use_ollama_cb = gr.Checkbox(label="啟用本機 Ollama 繁中轉英文", value=False)
+                            ollama_model_tb = gr.Textbox(label="Ollama 模型名稱", value="qwen2.5")
+                        use_upscale_cb = gr.Checkbox(label="啟用 Real-ESRGAN 2倍無損畫質放大", value=True)
 
-                    gen_btn = gr.Button("🎨 開始批次生成插圖", variant="primary", size="lg")
+                batch_gen_btn = gr.Button("🚀 開始批次生成插圖（自動存入下一個可用存檔槽）", variant="primary")
+                batch_status = gr.Textbox(label="執行狀態", interactive=False)
 
-                with gr.Column(scale=5):
-                    gallery_output = gr.Gallery(label="生成結果預覽", columns=2, height=480)
-                    gen_status = gr.Textbox(label="執行狀態與商用紀錄檔資訊", interactive=False)
+            # ------------------------------------------
+            # 分頁 2：分鏡剪輯台（微調、重繪、覆蓋、插入、刪除、排序）
+            # ------------------------------------------
+            with gr.Tab("2️⃣ 分鏡剪輯台（微調 / 插入 / 刪除 / 排序）"):
+                storyboard_gallery = gr.Gallery(
+                    label="🎞️ 當前存檔分鏡總覽牆",
+                    value=build_gallery_items(init_slot),
+                    columns=5,
+                    height="auto"
+                )
 
-        # --- 分頁 2：單張微調重繪 ---
-        with gr.Tab("2️⃣ 單張插圖微調與重繪"):
-            gr.Markdown("若某張圖片構圖不滿意，或想單獨調整該張圖在影片中的停留秒數，可在此單獨修改，無需重跑整本劇本。")
-            with gr.Row():
-                with gr.Column(scale=5):
-                    scene_selector = gr.Dropdown(label="選擇要修改的幕數", choices=[])
-                    edit_prompt_input = gr.Textbox(label="英文繪圖提示詞 (可直接微調細節)", lines=4)
-                    edit_duration_input = gr.Number(label="影片停留秒數 (秒)", value=5.0)
-                    regen_btn = gr.Button("🔄 重新生成此張插圖並更新秒數", variant="primary")
-                    regen_status = gr.Textbox(label="重繪狀態", interactive=False)
-                with gr.Column(scale=5):
-                    single_img_output = gr.Image(label="單張預覽", height=400)
+                with gr.Row():
+                    scene_selector = gr.Dropdown(
+                        label="選擇要編輯的幕數",
+                        choices=build_scene_dropdown_choices(init_slot),
+                        value=1 if build_scene_dropdown_choices(init_slot) else None,
+                        scale=3
+                    )
+                    move_up_btn = gr.Button("⬆️ 往前移一幕", scale=1)
+                    move_down_btn = gr.Button("⬇️ 往後移一幕", scale=1)
+                    delete_scene_btn = gr.Button("🗑️ 刪除此幕", variant="stop", scale=1)
 
-        # --- 分頁 3：一鍵合成 MP4 影片 ---
-        with gr.Tab("3️⃣ 一鍵合成 MP4 有聲書影片"):
-            gr.Markdown("💡 **提示**：若在分頁 1 勾選了「2倍無損畫質放大」，此處輸出的影片也將直接以高畫質 2K/4K 解析度渲染。")
-            with gr.Row():
-                with gr.Column(scale=4):
-                    audio_input = gr.Audio(label="上傳配音檔 (支援 MP3 / WAV / M4A，不傳則輸出無聲影片)", type="filepath")
-                    trans_input = gr.Slider(label="圖片切換淡入淡出轉場秒數", minimum=0.0, maximum=2.0, value=0.5, step=0.1)
-                    fps_input = gr.Dropdown(label="影片幀率 (FPS)", choices=[24, 30, 60], value=24)
-                    video_btn = gr.Button("🎬 一鍵合成高畫質 MP4 影片", variant="primary", size="lg")
-                    video_status = gr.Textbox(label="合成狀態", interactive=False)
-                with gr.Column(scale=6):
-                    video_output = gr.Video(label="成品影片預覽與下載")
+                with gr.Row():
+                    with gr.Column(scale=2):
+                        current_scene_preview = gr.Image(label="當前幕數預覽", interactive=False)
+                    with gr.Column(scale=3):
+                        edit_prompt_tb = gr.Textbox(label="英文繪圖提示詞（可直接修改重繪）", lines=4)
+                        edit_subtitle_tb = gr.Textbox(label="該幕字幕台詞", lines=2)
+                        edit_duration_num = gr.Number(label="影片停留秒數（秒）", value=5.0)
+                        with gr.Row():
+                            save_meta_btn = gr.Button("💾 僅儲存文字與秒數修改")
+                            regen_single_btn = gr.Button("🔄 重新生成此張插圖", variant="primary")
 
-    ratio_dropdown.change(
-        fn=update_dimensions_from_ratio,
-        inputs=[ratio_dropdown],
-        outputs=[width_input, height_input]
-    )
+                gr.Markdown("### 📤 上傳自訂圖片（覆蓋當前幕數 或 插入全新一幕）")
+                with gr.Row():
+                    custom_upload_img = gr.Image(label="上傳本機圖片", type="pil", scale=2)
+                    with gr.Column(scale=3):
+                        custom_sub_tb = gr.Textbox(label="新圖片字幕台詞（選填）", lines=2)
+                        custom_dur_num = gr.Number(label="新圖片停留秒數（秒）", value=5.0)
+                        custom_gen_prompt_tb = gr.Textbox(label="若未上傳圖片，也可輸入提示詞直接「AI 生成並插入新幕」", lines=2)
+                        with gr.Row():
+                            replace_upload_btn = gr.Button("🔁 用上傳圖片覆蓋當前幕數")
+                            insert_after_btn = gr.Button("➕ 在當前幕數之後插入新幕", variant="secondary")
 
-    gen_btn.click(
-        fn=batch_generate_images,
-        inputs=[script_input, style_input, neg_input, width_input, height_input, steps_input, cfg_input, ollama_checkbox, upscale_checkbox],
-        outputs=[gallery_output, gen_status, scene_selector]
-    )
+                edit_status = gr.Textbox(label="剪輯台操作訊息", interactive=False)
 
-    scene_selector.change(
-        fn=load_scene_for_edit,
-        inputs=[scene_selector],
-        outputs=[edit_prompt_input, edit_duration_input, single_img_output]
-    )
+            # ------------------------------------------
+            # 分頁 3：一鍵合成有聲書影片
+            # ------------------------------------------
+            with gr.Tab("3️⃣ 一鍵製片（動態運鏡 & 自動字幕）"):
+                with gr.Row():
+                    with gr.Column(scale=2):
+                        audio_input = gr.Audio(label="🎙️ 上傳配音音訊檔（MP3 / WAV，若未上傳則輸出無聲影片）", type="filepath")
+                        enable_kb_cb = gr.Checkbox(label="🎥 啟用 Ken Burns 電影感動態微運鏡（緩慢推進/拉遠）", value=True)
+                        enable_sub_cb = gr.Checkbox(label="📝 自動壓印同步字幕（優先使用外部 SRT，否則自動使用各幕台詞）", value=True)
+                        external_srt_input = gr.File(label="📄 上傳外部 .srt 字幕檔（選填，留空則自動依劇本生成）", file_types=[".srt"])
+                        sub_font_size = gr.Slider(label="字幕字體大小", minimum=16, maximum=48, value=24, step=2)
+                        render_btn = gr.Button("🎬 開始合成最終有聲書影片", variant="primary")
+                        render_status = gr.Textbox(label="製片進度與結果", interactive=False)
+                    with gr.Column(scale=3):
+                        final_video_output = gr.Video(label="成品影片預覽與下載")
 
-    regen_btn.click(
-        fn=regenerate_single_scene,
-        inputs=[scene_selector, edit_prompt_input, edit_duration_input, neg_input, width_input, height_input, steps_input, cfg_input, upscale_checkbox],
-        outputs=[single_img_output, regen_status]
-    )
+        # ==========================================
+        # 事件綁定區
+        # ==========================================
+        slot_dropdown.change(
+            fn=on_slot_change,
+            inputs=[slot_dropdown],
+            outputs=[slot_lock_checkbox, storyboard_gallery, scene_selector, edit_prompt_tb, edit_subtitle_tb, edit_duration_num, current_scene_preview]
+        )
 
-    video_btn.click(
-        fn=build_audiobook_video,
-        inputs=[audio_input, trans_input, fps_input],
-        outputs=[video_output, video_status]
-    )
+        slot_lock_checkbox.change(
+            fn=on_toggle_lock,
+            inputs=[slot_dropdown, slot_lock_checkbox],
+            outputs=[slot_dropdown]
+        )
+
+        batch_gen_btn.click(
+            fn=batch_generate_images,
+            inputs=[
+                script_input, style_prefix_input, char_lock_input, neg_prompt_input,
+                aspect_ratio_radio, steps_slider, seed_input,
+                use_ollama_cb, ollama_model_tb, use_upscale_cb,
+                style_ref_image, ip_adapter_scale
+            ],
+            outputs=[batch_status, slot_dropdown, storyboard_gallery, scene_selector]
+        )
+
+        scene_selector.change(
+            fn=load_single_scene_detail,
+            inputs=[slot_dropdown, scene_selector],
+            outputs=[edit_prompt_tb, edit_subtitle_tb, edit_duration_num, current_scene_preview]
+        )
+
+        save_meta_btn.click(
+            fn=update_scene_meta_only,
+            inputs=[slot_dropdown, scene_selector, edit_prompt_tb, edit_subtitle_tb, edit_duration_num],
+            outputs=[edit_status, storyboard_gallery, scene_selector]
+        )
+
+        regen_single_btn.click(
+            fn=regenerate_single_scene,
+            inputs=[
+                slot_dropdown, scene_selector, edit_prompt_tb, edit_subtitle_tb, edit_duration_num,
+                neg_prompt_input, aspect_ratio_radio, steps_slider, seed_input, use_upscale_cb,
+                style_ref_image, ip_adapter_scale
+            ],
+            outputs=[edit_status, storyboard_gallery, scene_selector, current_scene_preview]
+        )
+
+        replace_upload_btn.click(
+            fn=replace_scene_with_upload,
+            inputs=[slot_dropdown, scene_selector, custom_upload_img, custom_sub_tb, custom_dur_num],
+            outputs=[edit_status, storyboard_gallery, scene_selector, current_scene_preview]
+        )
+
+        insert_after_btn.click(
+            fn=insert_new_scene_after,
+            inputs=[
+                slot_dropdown, scene_selector, custom_upload_img, custom_gen_prompt_tb, custom_sub_tb, custom_dur_num,
+                neg_prompt_input, aspect_ratio_radio, steps_slider, seed_input, use_upscale_cb
+            ],
+            outputs=[edit_status, storyboard_gallery, scene_selector, current_scene_preview]
+        )
+
+        delete_scene_btn.click(
+            fn=delete_single_scene,
+            inputs=[slot_dropdown, scene_selector],
+            outputs=[edit_status, storyboard_gallery, scene_selector, edit_prompt_tb, edit_subtitle_tb, edit_duration_num, current_scene_preview]
+        )
+
+        move_up_btn.click(
+            fn=lambda s, i: move_scene_order(s, i, "up"),
+            inputs=[slot_dropdown, scene_selector],
+            outputs=[edit_status, storyboard_gallery, scene_selector]
+        )
+
+        move_down_btn.click(
+            fn=lambda s, i: move_scene_order(s, i, "down"),
+            inputs=[slot_dropdown, scene_selector],
+            outputs=[edit_status, storyboard_gallery, scene_selector]
+        )
+
+        render_btn.click(
+            fn=render_final_video,
+            inputs=[slot_dropdown, audio_input, enable_kb_cb, enable_sub_cb, external_srt_input, sub_font_size],
+            outputs=[render_status, final_video_output]
+        )
+
+    return demo
+
 
 if __name__ == "__main__":
-    demo.launch(inbrowser=True)
+    app = create_ui()
+    app.launch(server_name="127.0.0.1", server_port=7860, inbrowser=True)
