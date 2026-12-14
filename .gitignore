@@ -1,0 +1,64 @@
+# Python 編譯與快取檔案
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Python 虛擬環境
+venv/
+env/
+ENV/
+.venv/
+
+# 專案自動生成的輸出圖片、時間軸與成品影片
+output_images/
+*.mp4
+*.mov
+*.avi
+*.mkv
+
+# 本機配音檔（避免大型音訊檔被推上 Git）
+*.mp3
+*.wav
+*.m4a
+*.flac
+
+# AI 模型權重檔（體積龐大，禁止推上 Git）
+*.safetensors
+*.ckpt
+*.bin
+*.pt
+*.pth
+*.onnx
+models/
+huggingface_cache/
+
+# 編輯器與 IDE 設定
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Windows 與 macOS 系統隱藏暫存檔
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+ehthumbs.db
+Desktop.ini
