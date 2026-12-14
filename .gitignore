@@ -48,6 +48,7 @@ output_images/
 *.onnx
 models/
 huggingface_cache/
+models/
 
 # 編輯器與 IDE 設定
 .vscode/
