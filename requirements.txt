@@ -7,3 +7,5 @@ requests>=2.31.0
 Pillow>=10.0.0
 moviepy>=2.0.0
 gradio>=4.20.0
+spandrel>=0.3.4
+numpy>=1.24.0
