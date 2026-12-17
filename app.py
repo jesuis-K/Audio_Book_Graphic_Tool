@@ -10,7 +10,11 @@ import numpy as np
 from datetime import datetime
 import tempfile
 import shutil
-import fal_client
+try:
+    import fal_client
+    HAS_FAL = True
+except ImportError:
+    HAS_FAL = False
 
 # Device detection
 if torch.cuda.is_available():
@@ -126,10 +130,13 @@ def create_ken_burns_video(images, scenes, output_path):
     return output_path
 
 def fal_generate_video(image, prompt, api_key, duration=5):
+    if not HAS_FAL:
+        return None, "未安裝 fal-client 套件，請先執行 pip install fal-client"
     if not api_key:
         return None, "請輸入 fal.ai API Key"
     os.environ["FAL_KEY"] = api_key
     try:
+
         with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
             image.save(tmp.name)
             result = fal_client.subscribe(
